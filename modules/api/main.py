@@ -9,12 +9,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from modules.ai import get_ai_client
 from modules.api.auth import get_current_user
 from modules.api.database import engine, Base
-from modules.api.routes import scans, auth, monitors, schedules, notifications, reports, tools, search, campaigns, dashboard, audit, posture, webhooks, export, findings, assets, inventory
+from modules.api.routes import scans, auth, monitors, schedules, notifications, reports, tools, search, campaigns, dashboard, audit, posture, webhooks, export, findings, assets, inventory, ai_config
+from modules.config import AIConfigError, validate_ai_configuration
 from modules.infra import get_queue
 
 Base.metadata.create_all(bind=engine)
+
+try:
+    validate_ai_configuration()
+except AIConfigError as exc:
+    logger.error("Invalid AI configuration at startup: %s", exc)
 
 # Add new User security columns if missing (migration)
 try:
@@ -67,6 +74,8 @@ try:
             ("total_input_tokens", "INTEGER DEFAULT 0"),
             ("total_output_tokens", "INTEGER DEFAULT 0"),
             ("estimated_cost", "REAL DEFAULT 0.0"),
+            ("ai_provider", "VARCHAR DEFAULT 'anthropic'"),
+            ("ai_model", "VARCHAR DEFAULT 'claude-sonnet-4-6'"),
         ]:
             try:
                 conn.execute(_text(f"ALTER TABLE scans ADD COLUMN IF NOT EXISTS {col} {col_type}"))
@@ -171,6 +180,7 @@ app.include_router(export.router, prefix="/api/export", tags=["export"])
 app.include_router(findings.router, prefix="/api/findings", tags=["findings"])
 app.include_router(assets.router, prefix="/api/assets", tags=["assets"])
 app.include_router(inventory.router, prefix="/api/inventory", tags=["inventory"])
+app.include_router(ai_config.router)
 
 
 @app.get("/health")
@@ -292,7 +302,7 @@ def send_chat_message(
             r.expire(f"scan:chat:inbox:{scan_id}", 86400)
             return {"status": "sent", "mode": "live"}
         else:
-            # Scan is finished — answer directly using Claude with report context
+            # Scan is finished — answer directly using the configured AI provider
             _answer_chat_with_ai(scan_id, scan, body.message, r)
             return {"status": "sent", "mode": "ai_reply"}
     except Exception as e:
@@ -300,12 +310,11 @@ def send_chat_message(
 
 
 def _answer_chat_with_ai(scan_id: str, scan, question: str, r):
-    """Use Claude to answer a question about a completed/failed scan."""
+    """Use the configured AI provider to answer scan chat questions."""
     import threading
 
     def _do_reply():
         try:
-            import anthropic
             from modules.infra import get_storage
 
             # Load scan report for context
@@ -365,18 +374,15 @@ def _answer_chat_with_ai(scan_id: str, scan, question: str, r):
                 "from the report when relevant. Be concise but thorough."
             )
 
-            client = anthropic.Anthropic()
-            response = client.messages.create(
+            client = get_ai_client()
+            response = client.create_message(
                 model=AI_MODEL,
                 max_tokens=4000,
                 system=system,
                 messages=merged,
             )
 
-            reply_text = ""
-            for block in response.content:
-                if hasattr(block, "text"):
-                    reply_text += block.text
+            reply_text = response.text
 
             if reply_text:
                 agent_msg = _json.dumps({
@@ -550,7 +556,6 @@ def _answer_global_chat(user, question: str, r, db):
 
     def _do_reply():
         try:
-            import anthropic
             from modules.infra import get_storage
             from modules.infra.elasticsearch import search as _es_search
 
@@ -804,18 +809,15 @@ def _answer_global_chat(user, question: str, r, db):
                 "When you detect stuck scans from get_stuck_scans, proactively ask if they should be force-retried or failed."
             )
 
-            client = anthropic.Anthropic()
-            response = client.messages.create(
+            client = get_ai_client()
+            response = client.create_message(
                 model=AI_MODEL,
                 max_tokens=4000,
                 system=system,
                 messages=merged,
             )
 
-            reply_text = ""
-            for block in response.content:
-                if hasattr(block, "text"):
-                    reply_text += block.text
+            reply_text = response.text
 
             if reply_text:
                 agent_msg = _json.dumps({
@@ -974,8 +976,7 @@ def execute_chat_action(
 
         def _do_cve_check():
             try:
-                import anthropic
-                client = anthropic.Anthropic()
+                client = get_ai_client()
                 system = (
                     "You are a CVE intelligence analyst. Given a list of technologies and versions, "
                     "identify known CVEs, actively exploited vulnerabilities, and security advisories "
@@ -984,7 +985,7 @@ def execute_chat_action(
                     "Focus on critical and high severity issues. Be concise and actionable."
                 )
                 tech_list = "\n".join(f"- {t}" for t in techs)
-                response = client.messages.create(
+                response = client.create_message(
                     model=AI_MODEL,
                     max_tokens=2000,
                     system=system,
@@ -993,10 +994,7 @@ def execute_chat_action(
                         "content": f"Check for known CVEs and security issues for these technologies:\n{tech_list}",
                     }],
                 )
-                reply_text = ""
-                for block in response.content:
-                    if hasattr(block, "text"):
-                        reply_text += block.text
+                reply_text = response.text
                 if reply_text:
                     alert_msg = _json.dumps({
                         "role": "agent",

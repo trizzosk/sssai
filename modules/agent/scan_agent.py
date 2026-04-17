@@ -1,5 +1,5 @@
 """
-AI scan agent — drives security tools autonomously using Claude.
+AI scan agent — drives security tools autonomously using the configured AI provider.
 
 Inspired by PentAGI architecture:
 - Sub-agent delegation (pentester, searcher, coder)
@@ -20,9 +20,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
-import anthropic
 import httpx
 
+from modules.ai import get_ai_client, text_message, tool_result_block, tool_result_message
 from modules.agent.tools import TOOLS, SUBAGENT_TOOLS
 from modules.agent.prompts import get_prompt
 from modules.agent.checkpoint import save_checkpoint, delete_checkpoint
@@ -34,7 +34,10 @@ from modules.config import (
     AI_MODEL_LIGHT,
     AI_MODEL_REASONING,
     get_cost_per_1m,
+    resolve_scan_ai_settings,
+    reasoning_param,
     thinking_param,
+    validate_scan_ai_configuration,
 )
 from modules.infra import get_storage, get_queue
 
@@ -50,33 +53,44 @@ CHECKPOINT_INTERVAL = 5        # save checkpoint every N iterations
 
 _REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379")
 
-# Pricing from central config
-_COST_PER_1M_INPUT, _COST_PER_1M_OUTPUT = get_cost_per_1m(AI_MODEL)
-
-
 class TokenTracker:
     """Tracks token usage and estimated cost across all LLM calls in a scan."""
 
     def __init__(self):
         self.total_input = 0
         self.total_output = 0
+        self.total_cost = 0.0
         self.calls = 0
         self.by_caller = {}  # caller -> {input, output, calls}
+        self.by_model = {}  # model -> {input, output, calls, cost}
 
-    def record(self, response, caller: str = "main"):
-        """Extract and accumulate token usage from an Anthropic response."""
+    def record(self, response, caller: str = "main", model: str | None = None):
+        """Extract and accumulate token usage from a normalized AI response."""
         usage = getattr(response, "usage", None)
         if not usage:
             return
         inp = getattr(usage, "input_tokens", 0) or 0
         out = getattr(usage, "output_tokens", 0) or 0
+        used_model = model or AI_MODEL
+        inp_cost, out_cost = get_cost_per_1m(used_model)
+        call_cost = ((inp / 1_000_000) * inp_cost) + ((out / 1_000_000) * out_cost)
         self.total_input += inp
         self.total_output += out
+        self.total_cost += call_cost
         self.calls += 1
-        entry = self.by_caller.setdefault(caller, {"input": 0, "output": 0, "calls": 0})
+        entry = self.by_caller.setdefault(caller, {"input": 0, "output": 0, "calls": 0, "cost_usd": 0.0})
         entry["input"] += inp
         entry["output"] += out
         entry["calls"] += 1
+        entry["cost_usd"] += call_cost
+        model_entry = self.by_model.setdefault(
+            used_model,
+            {"input": 0, "output": 0, "calls": 0, "cost_usd": 0.0},
+        )
+        model_entry["input"] += inp
+        model_entry["output"] += out
+        model_entry["calls"] += 1
+        model_entry["cost_usd"] += call_cost
 
     @property
     def total_tokens(self) -> int:
@@ -85,10 +99,7 @@ class TokenTracker:
     @property
     def estimated_cost(self) -> float:
         """Estimated cost in USD."""
-        return (
-            (self.total_input / 1_000_000) * _COST_PER_1M_INPUT
-            + (self.total_output / 1_000_000) * _COST_PER_1M_OUTPUT
-        )
+        return self.total_cost
 
     def summary(self) -> dict:
         return {
@@ -98,7 +109,70 @@ class TokenTracker:
             "estimated_cost_usd": round(self.estimated_cost, 4),
             "api_calls": self.calls,
             "by_caller": self.by_caller,
+            "by_model": self.by_model,
         }
+
+
+def _is_retryable_ai_error(exc: Exception) -> bool:
+    """Return True for transient provider/network failures worth retrying."""
+    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+        return True
+
+    exc_type = type(exc)
+    module_name = (getattr(exc_type, "__module__", "") or "").lower()
+    error_name = exc_type.__name__
+    if error_name in {
+        "APIConnectionError",
+        "APITimeoutError",
+        "RateLimitError",
+        "InternalServerError",
+        "APIStatusError",
+    } and any(provider in module_name for provider in ("anthropic", "openai")):
+        return True
+
+    status_code = getattr(exc, "status_code", None)
+    return status_code in {408, 409, 429, 500, 502, 503, 504}
+
+
+def _call_ai_with_retries(
+    client,
+    *,
+    request: dict,
+    retries: int = 4,
+    scan_id: str | None = None,
+    context_label: str = "ai",
+):
+    """Execute an AI call with provider-neutral retry handling."""
+    provider_name = getattr(client, "provider_name", "ai")
+    for attempt in range(1, retries + 1):
+        try:
+            return client.create_message(**request)
+        except Exception as exc:
+            if not _is_retryable_ai_error(exc) or attempt >= retries:
+                raise
+            wait_seconds = min(30, 5 * (2 ** (attempt - 1)))
+            log.warning(
+                "Scan %s: %s provider transient error during %s (attempt %d/%d), retrying in %ds: %s",
+                scan_id or "-",
+                provider_name,
+                context_label,
+                attempt,
+                retries,
+                wait_seconds,
+                exc,
+            )
+            time.sleep(wait_seconds)
+
+
+def _scan_ai_settings(config: dict | None = None) -> dict[str, str]:
+    config = config or {}
+    return resolve_scan_ai_settings(
+        provider=config.get("ai_provider"),
+        model=config.get("ai_model"),
+        discovery_model=config.get("ai_model_discovery"),
+        critical_model=config.get("ai_model_critical"),
+        light_model=config.get("ai_model_light"),
+    )
 
 
 # ── Tool handlers ────────────────────────────────────────────────────────
@@ -1409,8 +1483,8 @@ _CVSS_SCORING_SYSTEM = (
 )
 
 
-def _ai_calculate_cvss(finding: dict, client) -> dict | None:
-    """Use Claude to calculate CVSS vector for a finding without a CVE."""
+def _ai_calculate_cvss(finding: dict, client, model: str | None = None) -> dict | None:
+    """Use the configured AI provider to calculate CVSS for a finding without a CVE."""
     try:
         prompt = (
             f"Finding title: {finding.get('title', '')}\n"
@@ -1418,13 +1492,14 @@ def _ai_calculate_cvss(finding: dict, client) -> dict | None:
             f"Description: {finding.get('description', '')[:500]}\n\n"
             "Calculate the CVSS 3.1 vector and base score for this finding."
         )
-        resp = client.messages.create(
-            model=AI_MODEL_LIGHT,
+        selected_model = model or _scan_ai_settings().get("light_model", AI_MODEL_LIGHT)
+        resp = client.create_message(
+            model=selected_model,
             max_tokens=256,
             system=_CVSS_SCORING_SYSTEM,
             messages=[{"role": "user", "content": prompt}],
         )
-        text = resp.content[0].text.strip()
+        text = resp.text.strip()
         # Strip markdown code fences if present
         if text.startswith("```"):
             text = text.split("```")[1]
@@ -1436,12 +1511,18 @@ def _ai_calculate_cvss(finding: dict, client) -> dict | None:
         return None
 
 
-def _run_cvss_scoring_pass(report: dict, client, token_tracker) -> None:
+def _run_cvss_scoring_pass(
+    report: dict,
+    client,
+    token_tracker,
+    *,
+    light_model: str | None = None,
+) -> None:
     """
     Post-process all findings to populate cvss_score, cvss_vector, and severity.
 
     - Findings with CVE IDs: fetch from NVD
-    - Findings without CVEs: use Claude AI to calculate based on characteristics
+    - Findings without CVEs: use the configured AI provider to calculate based on characteristics
     - Severity is re-derived from the CVSS score using standard ranges
     """
     findings = report.get("findings", [])
@@ -1471,7 +1552,7 @@ def _run_cvss_scoring_pass(report: dict, client, token_tracker) -> None:
 
         # Fall back to AI calculation for findings without CVEs or when NVD lookup fails
         if not cvss_info:
-            cvss_info = _ai_calculate_cvss(finding, client)
+            cvss_info = _ai_calculate_cvss(finding, client, model=light_model)
 
         if cvss_info:
             score = cvss_info.get("cvss_score")
@@ -1548,7 +1629,8 @@ def _handle_subagent(agent_type: str, input: dict, scan_context: dict | None) ->
         allowed = _SUBAGENT_TOOL_ACCESS[agent_type]
         agent_tools = [t for t in TOOLS + SUBAGENT_TOOLS if t["name"] in allowed]
 
-        client = anthropic.Anthropic()
+        ai_settings = _scan_ai_settings(scan_context)
+        client = get_ai_client(provider=ai_settings["provider"])
         messages = [{"role": "user", "content": f"Task: {task}"}]
 
         max_iterations = 20
@@ -1557,50 +1639,44 @@ def _handle_subagent(agent_type: str, input: dict, scan_context: dict | None) ->
         tracker = scan_context.get("_token_tracker") if scan_context else None
 
         for _ in range(max_iterations):
-            for _sa_attempt in range(1, 4):
-                try:
-                    response = client.messages.create(
-                        model=AI_MODEL,
-                        max_tokens=8000,
-                        system=system_prompt,
-                        tools=agent_tools,
-                        messages=messages,
-                    )
-                    break
-                except (anthropic.APIConnectionError, anthropic.APITimeoutError):
-                    if _sa_attempt >= 3:
-                        raise
-                    time.sleep(5 * _sa_attempt)
+            response = _call_ai_with_retries(
+                client,
+                request={
+                    "model": ai_settings["discovery_model"],
+                    "max_tokens": 8000,
+                    "system": system_prompt,
+                    "tools": agent_tools,
+                    "messages": messages,
+                },
+                retries=3,
+                scan_id=scan_context.get("scan_id") if scan_context else None,
+                context_label=f"subagent_{agent_type}",
+            )
             if tracker:
-                tracker.record(response, caller=f"subagent_{agent_type}")
+                tracker.record(response, caller=f"subagent_{agent_type}", model=ai_settings["discovery_model"])
 
             if response.stop_reason == "end_turn":
-                text = "".join(b.text for b in response.content if hasattr(b, "text"))
+                text = response.text
                 all_output.append(text)
                 break
 
             if response.stop_reason == "tool_use":
                 tool_results = []
-                for block in response.content:
-                    if block.type == "tool_use":
-                        result = handle_tool(block.name, block.input)
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": result,
+                for block in response.tool_calls:
+                    result = handle_tool(block.name, block.input)
+                    tool_results.append(tool_result_block(block.id, result))
+                    # Log sub-agent activity
+                    if scan_context and scan_context.get("scan_id"):
+                        _log_activity(scan_context["scan_id"], {
+                            "type": "subagent",
+                            "agent": agent_type,
+                            "tool": block.name,
+                            "input": str(block.input)[:150],
+                            "timestamp": time.strftime("%H:%M:%S"),
                         })
-                        # Log sub-agent activity
-                        if scan_context and scan_context.get("scan_id"):
-                            _log_activity(scan_context["scan_id"], {
-                                "type": "subagent",
-                                "agent": agent_type,
-                                "tool": block.name,
-                                "input": str(block.input)[:150],
-                                "timestamp": time.strftime("%H:%M:%S"),
-                            })
 
-                messages.append({"role": "assistant", "content": response.content})
-                messages.append({"role": "user", "content": tool_results})
+                messages.append(response.assistant_message())
+                messages.append(tool_result_message(tool_results))
             else:
                 break
 
@@ -1837,6 +1913,8 @@ def _handle_get_scan_status(input: dict, scan_context: dict | None) -> str:
             "id": scan.id,
             "target": scan.target,
             "scan_type": scan.scan_type,
+            "ai_provider": getattr(scan, "ai_provider", None),
+            "ai_model": getattr(scan, "ai_model", None),
             "status": scan.status,
             "risk_score": scan.risk_score,
             "findings_count": scan.findings_count,
@@ -2406,8 +2484,8 @@ def _run_execution_monitor(client, messages: list, loop_detector: LoopDetector,
                         if item.get("type") == "tool_result":
                             text = str(item.get("content", ""))[:200]
                             recent_actions.append(f"  Result: {text}")
-                    elif hasattr(item, "name"):
-                        recent_actions.append(f"  Tool: {item.name}")
+                    elif isinstance(item, dict) and item.get("type") == "tool_call":
+                        recent_actions.append(f"  Tool: {item.get('name', '')}")
 
         # Attack surface and plan awareness
         surface_info = ""
@@ -2449,16 +2527,17 @@ def _run_execution_monitor(client, messages: list, loop_detector: LoopDetector,
             f"Provide a brief (2-3 sentence) recommendation."
         )
 
-        response = client.messages.create(
-            model=AI_MODEL_LIGHT,
+        light_model = _scan_ai_settings(scan_context)["light_model"]
+        response = client.create_message(
+            model=light_model,
             max_tokens=500,
             messages=[{"role": "user", "content": monitor_prompt}],
         )
         tracker = scan_context.get("_token_tracker") if scan_context else None
         if tracker:
-            tracker.record(response, caller="monitor")
+            tracker.record(response, caller="monitor", model=light_model)
 
-        text = "".join(b.text for b in response.content if hasattr(b, "text"))
+        text = response.text
         return f"[EXECUTION MONITOR]: {text}" if text else None
 
     except Exception as e:
@@ -2489,7 +2568,7 @@ def _find_safe_split(messages: list, keep_recent: int) -> int:
 
     Returns the index where 'to_keep' should start. The message at this index
     must be a 'user' message with plain text content (not tool_results), so
-    the Anthropic API sees a clean conversation boundary.
+    the provider adapter sees a clean conversation boundary.
     """
     # Start from the desired split point and walk backwards to find a safe boundary
     ideal_split = max(1, len(messages) - keep_recent)
@@ -2510,8 +2589,8 @@ def _find_safe_split(messages: list, keep_recent: int) -> int:
 def _summarize_chain(client, messages: list, scan_context: dict | None = None) -> list:
     """Summarize older messages to reduce context size, keeping recent ones intact.
 
-    Critical: maintains tool_use/tool_result pairing in the kept portion to avoid
-    Anthropic API 400 errors ('unexpected tool_use_id found in tool_result blocks').
+    Critical: maintains tool_call/tool_result pairing in the kept portion to avoid
+    provider-side message validation errors when resuming tool conversations.
     """
     if len(messages) <= KEEP_RECENT + 1:
         return messages
@@ -2537,16 +2616,19 @@ def _summarize_chain(client, messages: list, scan_context: dict | None = None) -
                 if isinstance(item, dict):
                     if item.get("type") == "tool_result":
                         old_text_parts.append(f"[tool_result]: {str(item.get('content', ''))[:1000]}")
-                elif hasattr(item, "name"):
-                    old_text_parts.append(f"[tool_use: {item.name}]: {str(getattr(item, 'input', ''))[:500]}")
+                elif isinstance(item, dict) and item.get("type") == "tool_call":
+                    old_text_parts.append(
+                        f"[tool_use: {item.get('name', '')}]: {str(item.get('input', ''))[:500]}"
+                    )
 
     old_text = "\n".join(old_text_parts)
     if len(old_text) > 30000:
         old_text = old_text[:30000] + "\n... [older history truncated]"
 
     try:
-        response = client.messages.create(
-            model=AI_MODEL_LIGHT,
+        light_model = _scan_ai_settings(scan_context)["light_model"]
+        response = client.create_message(
+            model=light_model,
             max_tokens=2000,
             messages=[{
                 "role": "user",
@@ -2560,8 +2642,8 @@ def _summarize_chain(client, messages: list, scan_context: dict | None = None) -
         )
         tracker = scan_context.get("_token_tracker") if scan_context else None
         if tracker:
-            tracker.record(response, caller="summarizer")
-        summary = "".join(b.text for b in response.content if hasattr(b, "text"))
+            tracker.record(response, caller="summarizer", model=light_model)
+        summary = response.text
     except Exception:
         summary = old_text[:3000] + "\n... [summarization failed, truncated]"
 
@@ -2609,16 +2691,17 @@ def _run_reflector(client, text_output: str, system_prompt: str, tools: list,
             "Respond with a brief instruction telling the agent what to do next."
         )
 
-        response = client.messages.create(
-            model=AI_MODEL_LIGHT,
+        light_model = _scan_ai_settings(scan_context)["light_model"]
+        response = client.create_message(
+            model=light_model,
             max_tokens=500,
             messages=[{"role": "user", "content": reflector_prompt}],
         )
         tracker = scan_context.get("_token_tracker") if scan_context else None
         if tracker:
-            tracker.record(response, caller="reflector")
+            tracker.record(response, caller="reflector", model=light_model)
 
-        redirect = "".join(b.text for b in response.content if hasattr(b, "text"))
+        redirect = response.text
         return redirect
 
     except Exception:
@@ -2709,17 +2792,18 @@ def _run_attack_chain_analysis(
     )
 
     try:
-        response = client.messages.create(
-            model=AI_MODEL_LIGHT,
+        light_model = _scan_ai_settings(scan_context)["light_model"]
+        response = client.create_message(
+            model=light_model,
             max_tokens=4000,
             messages=[{"role": "user", "content": prompt}],
         )
 
         tracker = scan_context.get("_token_tracker") if scan_context else None
         if tracker:
-            tracker.record(response, caller="attack_chain_analysis")
+            tracker.record(response, caller="attack_chain_analysis", model=light_model)
 
-        text = "".join(b.text for b in response.content if hasattr(b, "text")).strip()
+        text = response.text.strip()
 
         # Strip markdown fences if present
         text = re.sub(r'^```\w*\n?', '', text.strip())
@@ -3111,10 +3195,10 @@ def _quick_progress_summary(messages: list) -> str:
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
-                if hasattr(block, "name"):
-                    tools_run.append(block.name)
-                    if block.name == "run_command" and hasattr(block, "input"):
-                        cmd = block.input.get("command", "")[:100]
+                if isinstance(block, dict) and block.get("type") == "tool_call":
+                    tools_run.append(block.get("name", ""))
+                    if block.get("name") == "run_command":
+                        cmd = str(block.get("input", {}).get("command", ""))[:100]
                         if cmd:
                             commands.append(cmd)
                 elif isinstance(block, dict) and block.get("type") == "tool_result":
@@ -3144,9 +3228,9 @@ def _extract_findings_from_messages(messages: list) -> list:
         content = msg.get("content")
         if isinstance(content, list):
             for block in content:
-                if hasattr(block, "name") and block.name == "report" and hasattr(block, "input"):
-                    findings.extend(block.input.get("findings", []))
-                elif hasattr(block, "name") and block.name == "update_attack_surface":
+                if isinstance(block, dict) and block.get("type") == "tool_call" and block.get("name") == "report":
+                    findings.extend(block.get("input", {}).get("findings", []))
+                elif isinstance(block, dict) and block.get("type") == "tool_call" and block.get("name") == "update_attack_surface":
                     pass  # attack surface tracked separately
     return findings[:50]  # cap at 50 findings
 
@@ -3183,10 +3267,18 @@ def _handle_browser_crawl(input: dict) -> str:
 
 def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = None):
     """Run an AI-driven scan against a target with PentAGI-inspired features."""
-    client = anthropic.Anthropic()
+    config = dict(config or {})
+    ai_settings = _scan_ai_settings(config)
+    validate_scan_ai_configuration(
+        provider=ai_settings["provider"],
+        model=ai_settings["reasoning_model"],
+        discovery_model=ai_settings["discovery_model"],
+        critical_model=ai_settings["critical_model"],
+        light_model=ai_settings["light_model"],
+    )
+    client = get_ai_client(provider=ai_settings["provider"])
     storage = get_storage()
     queue = get_queue()
-    config = config or {}
 
     token_tracker = TokenTracker()
 
@@ -3201,6 +3293,9 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
         "user_id": (config or {}).get("user_id"),
         "_token_tracker": token_tracker,
         "_budget": budget,
+        "ai_provider": ai_settings["provider"],
+        "ai_model": ai_settings["reasoning_model"],
+        "ai_models": ai_settings,
     }
 
     # ── Authenticated session setup ──
@@ -3511,6 +3606,8 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
                         "commands_executed": commands_executed,
                         "total_tool_calls": loop_detector.total_calls,
                         "scan_id": scan_id, "target": target, "scan_type": scan_type,
+                        "ai_provider": ai_settings["provider"],
+                        "ai_model": ai_settings["reasoning_model"],
                         "stopped_by_user": True,
                         "phase_timings": _finalise_phase_timings(scan_context),
                         **token_tracker.summary(),
@@ -3522,11 +3619,12 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
         except Exception:
             pass
 
-        # ── Main LLM call ──
-        # Use reasoning tier (Sonnet 4.6) with extended thinking on supported models.
-        # Falls back to discovery tier (Haiku) via AI_MODEL_REASONING env override.
-        _main_model = AI_MODEL_REASONING
+        # ── Main AI call ──
+        # Use the configured reasoning tier with provider-specific reasoning controls
+        # where supported, while preserving the existing tool loop behavior.
+        _main_model = ai_settings["reasoning_model"]
         _thinking = thinking_param(_main_model)
+        _reasoning = reasoning_param(_main_model)
         _kwargs = {
             "model": _main_model,
             "max_tokens": 16000,
@@ -3536,22 +3634,16 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
         }
         if _thinking:
             _kwargs["thinking"] = _thinking
-        # Retry on transient network errors (Docker Desktop flakes, DNS timeouts)
-        _max_retries = 4
-        for _attempt in range(1, _max_retries + 1):
-            try:
-                response = client.messages.create(**_kwargs)
-                break
-            except (anthropic.APIConnectionError, anthropic.APITimeoutError) as _net_err:
-                if _attempt >= _max_retries:
-                    raise
-                _wait = min(30, 5 * (2 ** (_attempt - 1)))  # 5, 10, 20s
-                log.warning(
-                    "Scan %s: Anthropic API transient error (attempt %d/%d), retrying in %ds: %s",
-                    scan_id, _attempt, _max_retries, _wait, _net_err,
-                )
-                time.sleep(_wait)
-        token_tracker.record(response, caller="main")
+        if _reasoning:
+            _kwargs["reasoning"] = _reasoning
+        response = _call_ai_with_retries(
+            client,
+            request=_kwargs,
+            retries=4,
+            scan_id=scan_id,
+            context_label="main_loop",
+        )
+        token_tracker.record(response, caller="main", model=_main_model)
 
         # Record in scan budget (#172) for stopping decisions
         try:
@@ -3560,7 +3652,7 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
                 budget.record(
                     getattr(_usage, "input_tokens", 0) or 0,
                     getattr(_usage, "output_tokens", 0) or 0,
-                    AI_MODEL,
+                    _main_model,
                 )
         except Exception:
             pass
@@ -3580,10 +3672,7 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
 
             # Log agent's reasoning text blocks alongside tool calls
             # so operators can see WHY the agent chose each action.
-            _reasoning_parts = [
-                b.text for b in response.content
-                if getattr(b, "type", "") == "text" and getattr(b, "text", "").strip()
-            ]
+            _reasoning_parts = [block.text for block in response.output if getattr(block, "text", "").strip()]
             if _reasoning_parts:
                 _reasoning = " ".join(_reasoning_parts)[:1500]
                 _log_activity(scan_id, {
@@ -3593,131 +3682,114 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
                 })
                 _post_agent_chat(scan_id, _reasoning[:800], "thinking")
 
-            for block in response.content:
-                if block.type == "tool_use":
-                    # ── Loop detection ──
-                    loop_warning = loop_detector.record(block.name, block.input)
-                    if loop_warning:
-                        _log_activity(scan_id, {
-                            "type": "warning",
-                            "message": loop_warning,
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
+            for block in response.tool_calls:
+                # ── Loop detection ──
+                loop_warning = loop_detector.record(block.name, block.input)
+                if loop_warning:
+                    _log_activity(scan_id, {
+                        "type": "warning",
+                        "message": loop_warning,
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
 
-                    if block.name == "run_command":
-                        commands_executed += 1
-                        cmd = block.input.get("command", "")[:200]
-                        queue.publish(f"scan-progress:{scan_id}", {
-                            "scan_id": scan_id,
-                            "status": "running",
-                            "command": cmd,
-                            "commands_executed": commands_executed,
-                            "iteration": iteration,
-                        })
-                        _log_activity(scan_id, {
-                            "type": "command",
-                            "tool": block.name,
-                            "command": cmd,
-                            "message": cmd,
-                            "index": commands_executed,
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
-                    elif block.name.startswith("delegate_to_"):
-                        agent_type = block.name.replace("delegate_to_", "")
-                        _log_activity(scan_id, {
-                            "type": "delegation",
-                            "agent": agent_type,
-                            "task": str(block.input.get("task", ""))[:200],
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
-                    elif block.name in ("web_search", "exploit_search"):
-                        _log_activity(scan_id, {
-                            "type": "search",
-                            "tool": block.name,
-                            "query": str(block.input.get("query", ""))[:200],
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
-                    elif block.name in ("search_memory", "store_memory"):
-                        _log_activity(scan_id, {
-                            "type": "memory",
-                            "tool": block.name,
-                            "input": str(block.input)[:200],
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
-                    elif block.name == "ask_human":
-                        _log_activity(scan_id, {
-                            "type": "chat",
-                            "direction": "agent_ask",
-                            "message": str(block.input.get("question", ""))[:200],
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
-                    elif block.name != "report":
-                        _log_activity(scan_id, {
-                            "type": "tool",
-                            "tool": block.name,
-                            "input": str(block.input)[:200],
-                            "timestamp": time.strftime("%H:%M:%S"),
-                        })
+                if block.name == "run_command":
+                    commands_executed += 1
+                    cmd = block.input.get("command", "")[:200]
+                    queue.publish(f"scan-progress:{scan_id}", {
+                        "scan_id": scan_id,
+                        "status": "running",
+                        "command": cmd,
+                        "commands_executed": commands_executed,
+                        "iteration": iteration,
+                    })
+                    _log_activity(scan_id, {
+                        "type": "command",
+                        "tool": block.name,
+                        "command": cmd,
+                        "message": cmd,
+                        "index": commands_executed,
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
+                elif block.name.startswith("delegate_to_"):
+                    agent_type = block.name.replace("delegate_to_", "")
+                    _log_activity(scan_id, {
+                        "type": "delegation",
+                        "agent": agent_type,
+                        "task": str(block.input.get("task", ""))[:200],
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
+                elif block.name in ("web_search", "exploit_search"):
+                    _log_activity(scan_id, {
+                        "type": "search",
+                        "tool": block.name,
+                        "query": str(block.input.get("query", ""))[:200],
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
+                elif block.name in ("search_memory", "store_memory"):
+                    _log_activity(scan_id, {
+                        "type": "memory",
+                        "tool": block.name,
+                        "input": str(block.input)[:200],
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
+                elif block.name == "ask_human":
+                    _log_activity(scan_id, {
+                        "type": "chat",
+                        "direction": "agent_ask",
+                        "message": str(block.input.get("question", ""))[:200],
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
+                elif block.name != "report":
+                    _log_activity(scan_id, {
+                        "type": "tool",
+                        "tool": block.name,
+                        "input": str(block.input)[:200],
+                        "timestamp": time.strftime("%H:%M:%S"),
+                    })
 
-                    result = handle_tool(block.name, block.input, scan_context)
+                result = handle_tool(block.name, block.input, scan_context)
 
-                    # Append loop warning to tool result if detected
-                    if loop_warning:
-                        result = f"{result}\n\n{loop_warning}"
+                if loop_warning:
+                    result = f"{result}\n\n{loop_warning}"
 
-                    if result == "__REPORT__":
-                        _record_phase(scan_context, "reporting")
-                        report = block.input
-                        # Critic sweep (#170) and exploitation gate (#167) moved
-                        # to post-processing so they see FINAL severities (after
-                        # CVSS scoring and triage re-score findings). Running
-                        # here would miss findings the agent submitted at lower
-                        # severity that post-processing later promoted.
-
-                        report["scan_metadata"] = {
-                            **report.get("scan_metadata", {}),
-                            "duration_seconds": int(time.time() - start_time),
-                            "commands_executed": commands_executed,
-                            "total_tool_calls": loop_detector.total_calls,
-                            "scan_id": scan_id,
-                            "target": target,
-                            "scan_type": scan_type,
-                            "phase_timings": _finalise_phase_timings(scan_context),
-                            "budget": budget.summary(),
-                            **token_tracker.summary(),
+                if result == "__REPORT__":
+                    _record_phase(scan_context, "reporting")
+                    report = block.input
+                    report["scan_metadata"] = {
+                        **report.get("scan_metadata", {}),
+                        "duration_seconds": int(time.time() - start_time),
+                        "commands_executed": commands_executed,
+                        "total_tool_calls": loop_detector.total_calls,
+                        "scan_id": scan_id,
+                        "target": target,
+                        "scan_type": scan_type,
+                        "ai_provider": ai_settings["provider"],
+                        "ai_model": ai_settings["reasoning_model"],
+                        "phase_timings": _finalise_phase_timings(scan_context),
+                        "budget": budget.summary(),
+                        **token_tracker.summary(),
+                    }
+                    if plan:
+                        report["scan_metadata"]["plan"] = plan[:2000]
+                    if scan_context.get("_attack_surface"):
+                        report["attack_surface"] = {
+                            **report.get("attack_surface", {}),
+                            **scan_context["_attack_surface"],
                         }
-                        if plan:
-                            report["scan_metadata"]["plan"] = plan[:2000]
-                        # Include attack surface and plan evolution from adaptive scanning
-                        if scan_context.get("_attack_surface"):
-                            report["attack_surface"] = {
-                                **report.get("attack_surface", {}),
-                                **scan_context["_attack_surface"],
-                            }
-                        if scan_context.get("_plan_history"):
-                            report["scan_metadata"]["plan_evolution"] = scan_context["_plan_history"]
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": "Report submitted successfully.",
-                        })
-                    else:
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": result,
-                        })
+                    if scan_context.get("_plan_history"):
+                        report["scan_metadata"]["plan_evolution"] = scan_context["_plan_history"]
+                    tool_results.append(tool_result_block(block.id, "Report submitted successfully."))
+                else:
+                    tool_results.append(tool_result_block(block.id, result))
 
-            messages.append({"role": "assistant", "content": response.content})
-            messages.append({"role": "user", "content": tool_results})
+            messages.append(response.assistant_message())
+            messages.append(tool_result_message(tool_results))
 
             if report:
                 break
 
         elif response.stop_reason == "end_turn":
-            text = "".join(
-                b.text for b in response.content if hasattr(b, "text")
-            )
+            text = response.text
 
             # Post agent's text to chat so human can see it
             if text.strip():
@@ -3734,12 +3806,12 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
 
                 redirect = _run_reflector(client, text, system_prompt, all_tools, scan_context=scan_context)
                 if redirect:
-                    messages.append({"role": "assistant", "content": response.content})
-                    messages.append({"role": "user", "content": (
+                    messages.append(response.assistant_message())
+                    messages.append(text_message("user", (
                         f"{redirect}\n\n"
                         "You MUST use a tool now. If you are done scanning, call the 'report' tool "
                         "with your structured findings. Do not respond with text only."
-                    )})
+                    )))
                     continue
 
             # If reflector exhausted or no report, create fallback report
@@ -3755,6 +3827,8 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
                         "scan_id": scan_id,
                         "target": target,
                         "scan_type": scan_type,
+                        "ai_provider": ai_settings["provider"],
+                        "ai_model": ai_settings["reasoning_model"],
                         "phase_timings": _finalise_phase_timings(scan_context),
                         **token_tracker.summary(),
                     },
@@ -3776,6 +3850,8 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
                 "scan_id": scan_id,
                 "target": target,
                 "scan_type": scan_type,
+                "ai_provider": ai_settings["provider"],
+                "ai_model": ai_settings["reasoning_model"],
                 "warning": reason,
                 "budget": budget.summary(),
                 "phase_timings": _finalise_phase_timings(scan_context),
@@ -3849,7 +3925,12 @@ def run_scan(scan_id: str, target: str, scan_type: str, config: dict | None = No
 
     # ── CVSS scoring pass ──
     try:
-        _run_cvss_scoring_pass(report, client, token_tracker)
+        _run_cvss_scoring_pass(
+            report,
+            client,
+            token_tracker,
+            light_model=ai_settings["light_model"],
+        )
     except Exception as exc:
         log.warning("CVSS scoring pass failed: %s", exc)
 
@@ -4239,7 +4320,7 @@ def run_validation(task_id: str, user_id: str, request: dict):
 
     _post_chat(f"Starting validation task for: **{finding[:100]}**\nTarget: {target}")
 
-    client = anthropic.Anthropic()
+    client = get_ai_client()
 
     system_prompt = (
         "You are an expert penetration tester and security researcher. "
@@ -4279,7 +4360,7 @@ def run_validation(task_id: str, user_id: str, request: dict):
 
     for iteration in range(max_iterations):
         try:
-            response = client.messages.create(
+            response = client.create_message(
                 model=AI_MODEL,
                 max_tokens=8000,
                 system=system_prompt,
@@ -4293,43 +4374,34 @@ def run_validation(task_id: str, user_id: str, request: dict):
         if response.stop_reason == "tool_use":
             tool_results = []
 
-            for block in response.content:
-                if block.type == "tool_use":
-                    if block.name == "submit_result":
-                        result = block.input
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": "Result submitted.",
-                        })
-                    else:
-                        # Log progress to chat
-                        if block.name == "run_command":
-                            cmd = block.input.get("command", "")
-                            _post_chat(f"`$ {cmd[:200]}`", "command")
-                        elif block.name == "write_file":
-                            _post_chat(f"Writing: `{block.input.get('path', '')}`", "file")
+            for block in response.tool_calls:
+                if block.name == "submit_result":
+                    result = block.input
+                    tool_results.append(tool_result_block(block.id, "Result submitted."))
+                else:
+                    # Log progress to chat
+                    if block.name == "run_command":
+                        cmd = block.input.get("command", "")
+                        _post_chat(f"`$ {cmd[:200]}`", "command")
+                    elif block.name == "write_file":
+                        _post_chat(f"Writing: `{block.input.get('path', '')}`", "file")
 
-                        tool_result = handle_tool(block.name, block.input)
-                        tool_results.append({
-                            "type": "tool_result",
-                            "tool_use_id": block.id,
-                            "content": tool_result,
-                        })
+                    tool_result = handle_tool(block.name, block.input)
+                    tool_results.append(tool_result_block(block.id, tool_result))
 
-            messages.append({"role": "assistant", "content": response.content})
-            messages.append({"role": "user", "content": tool_results})
+            messages.append(response.assistant_message())
+            messages.append(tool_result_message(tool_results))
 
             if result:
                 break
 
         elif response.stop_reason == "end_turn":
-            text = "".join(b.text for b in response.content if hasattr(b, "text"))
-            messages.append({"role": "assistant", "content": response.content})
-            messages.append({"role": "user", "content": (
+            text = response.text
+            messages.append(response.assistant_message())
+            messages.append(text_message("user", (
                 "You must call submit_result with your findings, even if you could not validate "
                 "the vulnerability. Explain what you tested and what the outcome was."
-            )})
+            )))
             if iteration > max_iterations - 3:
                 break
 

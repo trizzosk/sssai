@@ -8,7 +8,7 @@ Before installing SSSAI, make sure you have the following:
 |-------------|----------------|-------|
 | **Docker** | 20.10+ | [Install Docker](https://docs.docker.com/get-docker/) |
 | **Docker Compose** | 2.0+ | Included with Docker Desktop |
-| **Anthropic API Key** | — | [Get your API key](https://console.anthropic.com/) |
+| **AI API Key** | — | Anthropic or OpenAI key, depending on your selected provider |
 | **Disk Space** | ~8 GB | Worker image contains 69+ scanning tools |
 | **RAM** | 4 GB minimum | Elasticsearch alone needs ~512 MB |
 
@@ -21,7 +21,7 @@ cd sssai/security-scanner
 
 ## Step 2: Configure Environment
 
-Copy the example environment file and add your API key:
+Copy the example environment file and add your provider credentials:
 
 ```bash
 cp .env.example .env
@@ -30,8 +30,13 @@ cp .env.example .env
 Open `.env` in your editor and set the required values:
 
 ```bash
-# REQUIRED — your Anthropic API key
+# REQUIRED — choose a provider and set its API key
+AI_PROVIDER=anthropic
 ANTHROPIC_API_KEY=sk-ant-your-key-here
+
+# OR
+AI_PROVIDER=openai
+OPENAI_API_KEY=sk-proj-your-key-here
 ```
 
 That's all you need to get started. The defaults work for local development. See [Configuration](configuration.md) for all available options.
@@ -44,7 +49,7 @@ If you're deploying beyond local development, also change these:
 # IMPORTANT — change the JWT secret for production
 JWT_SECRET=your-strong-random-secret-here
 
-# Optional — upgrade AI model for better scan quality
+# Optional — upgrade the reasoning model for better scan quality
 AI_MODEL=claude-sonnet-4-20250514
 ```
 
@@ -154,15 +159,21 @@ api:
 
 ### API key errors
 
-If scans fail immediately, verify your Anthropic API key:
+If scans fail immediately, verify the API key for your selected provider:
 
 ```bash
-# Test your API key
+# Test an Anthropic API key
 curl https://api.anthropic.com/v1/messages \
   -H "x-api-key: $ANTHROPIC_API_KEY" \
   -H "content-type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{"model":"claude-haiku-4-5-20251001","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}'
+
+# Test an OpenAI API key
+curl https://api.openai.com/v1/responses \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "content-type: application/json" \
+  -d '{"model":"gpt-5.4-mini","input":"hi"}'
 ```
 
 ### Checking logs

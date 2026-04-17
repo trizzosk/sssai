@@ -20,21 +20,9 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Literal
 
+from modules.config import get_cost_per_1m
+
 BudgetStatus = Literal["ok", "warn_80", "exhausted"]
-
-# Per-1M-token pricing per model family. Keys match the start of the model id.
-_PRICING: dict[str, tuple[float, float]] = {
-    "claude-opus-4":   (15.00, 75.00),
-    "claude-sonnet-4": (3.00, 15.00),
-    "claude-haiku-4":  (0.80, 4.00),
-}
-
-
-def _cost_for_model(model: str) -> tuple[float, float]:
-    for key, costs in _PRICING.items():
-        if model.startswith(key):
-            return costs
-    return (0.80, 4.00)
 
 
 # ── Default budgets by scan type ───────────────────────────────────────────
@@ -122,7 +110,7 @@ class ScanBudget:
         """Record one model-call's consumption and update cost estimate."""
         self.input_tokens += max(0, int(input_tokens or 0))
         self.output_tokens += max(0, int(output_tokens or 0))
-        inp_1m, out_1m = _cost_for_model(model)
+        inp_1m, out_1m = get_cost_per_1m(model)
         self.usd_cost += (input_tokens or 0) * inp_1m / 1_000_000
         self.usd_cost += (output_tokens or 0) * out_1m / 1_000_000
 

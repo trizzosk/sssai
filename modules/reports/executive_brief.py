@@ -10,6 +10,8 @@ from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader
 
+from modules.ai import get_ai_client
+
 log = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -196,9 +198,8 @@ def _generate_ai_content(
     severity_counts: dict,
     financial_exposure: dict,
 ) -> dict:
-    """Use Claude to generate plain-English executive content."""
+    """Use the configured AI provider to generate executive content."""
     try:
-        import anthropic
         from modules.config import AI_MODEL_LIGHT
 
         target = scan_info.get("target", "the target system")
@@ -231,13 +232,13 @@ Respond with valid JSON containing exactly these keys:
 
 Be direct, professional, and avoid all technical jargon. Use dollar figures from the exposure estimate."""
 
-        client = anthropic.Anthropic()
-        response = client.messages.create(
+        client = get_ai_client()
+        response = client.create_message(
             model=AI_MODEL_LIGHT,
             max_tokens=600,
             messages=[{"role": "user", "content": prompt}],
         )
-        text = response.content[0].text.strip()
+        text = response.text.strip()
         # Strip markdown code fences if present
         if text.startswith("```"):
             text = text.split("```")[1]

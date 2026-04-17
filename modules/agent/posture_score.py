@@ -7,6 +7,8 @@ and stores daily snapshots in Elasticsearch (scanner-security-posture index).
 import logging
 from datetime import datetime, timezone, timedelta
 
+from modules.ai import get_ai_client
+
 log = logging.getLogger(__name__)
 
 # Severity penalty weights (subtracted from 100)
@@ -233,13 +235,12 @@ def generate_posture_commentary(
     target: str,
     findings: list[dict],
 ) -> dict:
-    """Use Claude to generate natural-language commentary and remediation forecast.
+    """Use the configured AI provider for commentary and remediation forecasts.
 
     Mutates posture_doc in place with 'commentary' and 'forecast' fields.
     Returns the updated doc.
     """
     try:
-        import anthropic
         from modules.config import AI_MODEL
 
         score = posture_doc["posture_score"]
@@ -266,16 +267,13 @@ def generate_posture_commentary(
             "Format: COMMENTARY: <text>\nFORECAST: <text>"
         )
 
-        client = anthropic.Anthropic()
-        response = client.messages.create(
+        client = get_ai_client()
+        response = client.create_message(
             model=AI_MODEL,
             max_tokens=400,
             messages=[{"role": "user", "content": prompt}],
         )
-        text = ""
-        for block in response.content:
-            if hasattr(block, "text"):
-                text += block.text
+        text = response.text
 
         commentary = ""
         forecast = ""

@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock
 
+from modules.ai.schema import AIResponse, AITextBlock
 from modules.agent.posture_score import (
     _severity_base_penalty,
     _cvss_factor,
@@ -436,7 +437,7 @@ class TestRemediationVelocityBonus(unittest.TestCase):
 
 
 class TestGeneratePostureCommentary(unittest.TestCase):
-    """Tests for generate_posture_commentary with mocked Anthropic."""
+    """Tests for generate_posture_commentary via the shared AI client."""
 
     def _make_posture_doc(self):
         return {
@@ -451,7 +452,7 @@ class TestGeneratePostureCommentary(unittest.TestCase):
 
     def test_exception_returns_doc_with_fallback(self):
         doc = self._make_posture_doc()
-        with patch.dict("sys.modules", {"anthropic": None}):
+        with patch("modules.agent.posture_score.get_ai_client", side_effect=RuntimeError("provider unavailable")):
             result = generate_posture_commentary(doc, "scan-1", "target.com", [])
         self.assertIs(result, doc)
         self.assertIn("moderate", result["commentary"])
@@ -461,22 +462,19 @@ class TestGeneratePostureCommentary(unittest.TestCase):
     def test_successful_commentary(self, mock_parse):
         doc = self._make_posture_doc()
 
-        mock_block = MagicMock()
-        mock_block.text = "COMMENTARY: Security posture is improving.\nFORECAST: By April 2026."
-
-        mock_response = MagicMock()
-        mock_response.content = [mock_block]
-
         mock_client = MagicMock()
-        mock_client.messages.create.return_value = mock_response
+        mock_client.create_message.return_value = AIResponse(
+            provider_name="openai",
+            output=[
+                AITextBlock(
+                    text="COMMENTARY: Security posture is improving.\nFORECAST: By April 2026."
+                )
+            ],
+        )
 
-        mock_anthropic = MagicMock()
-        mock_anthropic.Anthropic.return_value = mock_client
-
-        with patch.dict("sys.modules", {"anthropic": mock_anthropic}):
-            with patch("modules.agent.posture_score.anthropic", mock_anthropic, create=True):
-                with patch("modules.config.AI_MODEL", "test-model"):
-                    result = generate_posture_commentary(doc, "scan-1", "t.com", [])
+        with patch("modules.agent.posture_score.get_ai_client", return_value=mock_client):
+            with patch("modules.config.AI_MODEL", "test-model"):
+                result = generate_posture_commentary(doc, "scan-1", "t.com", [])
 
         self.assertEqual(result["commentary"], "Security posture is improving.")
         self.assertEqual(result["forecast"], "By April 2026.")

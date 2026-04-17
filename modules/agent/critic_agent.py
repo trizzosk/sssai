@@ -5,7 +5,7 @@ Challenges a single finding and returns a structured verdict the main
 agent must address before including the finding in the final report.
 
 Design:
-  - Separate, short Claude call using the light model (cost guard)
+  - Separate, short AI call using the light model (cost guard)
   - Strict JSON response — deterministic to parse and act on
   - Three verdicts: accept | reject | needs_more_evidence
   - Results feed back into the main agent via tool_result
@@ -25,6 +25,8 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+
+from modules.ai import get_ai_client
 
 log = logging.getLogger(__name__)
 
@@ -107,16 +109,7 @@ def challenge_finding(finding: dict) -> dict:
     so the caller always gets a usable verdict object.
     """
     try:
-        import anthropic
-    except ImportError:
-        return {
-            "verdict": "needs_more_evidence",
-            "confidence": 0.0,
-            "summary": "anthropic SDK not available",
-        }
-
-    try:
-        client = anthropic.Anthropic()
+        client = get_ai_client()
         # Keep the finding compact — strip huge response bodies and screenshots
         compact = {
             k: (v if len(json.dumps(v, default=str)) < 4000 else "<truncated>")
@@ -129,17 +122,14 @@ def challenge_finding(finding: dict) -> dict:
             + json.dumps(compact, default=str, indent=2)[:8000]
         )
 
-        resp = client.messages.create(
+        resp = client.create_message(
             model=_critic_model(),
             max_tokens=1500,
             system=_load_prompt(),
             messages=[{"role": "user", "content": user_msg}],
         )
 
-        text_blocks = [
-            b.text for b in resp.content if getattr(b, "type", "") == "text"
-        ]
-        text = "\n".join(text_blocks) if text_blocks else ""
+        text = resp.text
         verdict = _parse_verdict_json(text)
         verdict["model"] = _critic_model()
         return verdict

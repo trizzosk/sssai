@@ -10,8 +10,13 @@ services:
       - REDIS_URL=redis://redis:6379
       - DATABASE_URL=postgresql://scanner:scanner@postgres:5432/scanner
       - JWT_SECRET=${JWT_SECRET:-dev-secret-change-in-production}
+      - AI_PROVIDER=${AI_PROVIDER:-anthropic}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - AI_MODEL=${AI_MODEL:-claude-haiku-4-5-20251001}
+      - AI_MODEL_DISCOVERY=${AI_MODEL_DISCOVERY:-}
+      - AI_MODEL_REASONING=${AI_MODEL_REASONING:-}
+      - AI_MODEL_CRITICAL=${AI_MODEL_CRITICAL:-}
       - AI_MODEL_LIGHT=${AI_MODEL_LIGHT:-claude-haiku-4-5-20251001}
       - ELASTICSEARCH_URL=http://elasticsearch:9200
     depends_on:
@@ -34,8 +39,13 @@ services:
       - RUNTIME=local
       - REDIS_URL=redis://redis:6379
       - DATABASE_URL=postgresql://scanner:scanner@postgres:5432/scanner
+      - AI_PROVIDER=${AI_PROVIDER:-anthropic}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - AI_MODEL=${AI_MODEL:-claude-haiku-4-5-20251001}
+      - AI_MODEL_DISCOVERY=${AI_MODEL_DISCOVERY:-}
+      - AI_MODEL_REASONING=${AI_MODEL_REASONING:-}
+      - AI_MODEL_CRITICAL=${AI_MODEL_CRITICAL:-}
       - AI_MODEL_LIGHT=${AI_MODEL_LIGHT:-claude-haiku-4-5-20251001}
       - NOTIFICATION_CHANNELS=${NOTIFICATION_CHANNELS:-[]}
       - ELASTICSEARCH_URL=http://elasticsearch:9200
@@ -98,7 +108,9 @@ services:
       - RUNTIME=local
       - REDIS_URL=redis://redis:6379
       - DATABASE_URL=postgresql://scanner:scanner@postgres:5432/scanner
+      - AI_PROVIDER=${AI_PROVIDER:-anthropic}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - AI_MODEL_LIGHT=${AI_MODEL_LIGHT:-claude-haiku-4-5-20251001}
       - API_URL=http://api:8000
       - ELASTICSEARCH_URL=http://elasticsearch:9200

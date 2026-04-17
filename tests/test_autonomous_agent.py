@@ -16,6 +16,7 @@ import time
 from unittest.mock import Mock, patch, MagicMock
 from datetime import datetime
 
+from modules.ai.schema import AIResponse, AITextBlock
 from modules.agent.autonomous_agent import (
     ScanPhase,
     StateManager,
@@ -27,6 +28,23 @@ from modules.agent.autonomous_agent import (
     LearningSystem,
     AutonomousAgent,
 )
+
+
+class DummyAIClient:
+    provider_name = "dummy"
+
+    def __init__(self, texts=None):
+        self._texts = list(texts or [])
+
+    def create_message(self, **kwargs):
+        text = self._texts.pop(0) if self._texts else ""
+        return AIResponse(provider_name="dummy", output=[AITextBlock(text=text)])
+
+    def normalize_response(self, response):
+        return response
+
+    def raw_client(self):
+        return self
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -129,8 +147,8 @@ class TestVulnerabilityAssessment:
     
     @pytest.fixture
     def mock_client(self):
-        """Mock Anthropic client."""
-        return Mock()
+        """Mock shared AI client."""
+        return DummyAIClient()
     
     def test_empty_findings_risk_score(self, mock_client):
         """Test risk score for empty findings."""
@@ -237,9 +255,8 @@ class TestDecisionEngine:
     
     @pytest.fixture
     def mock_client(self):
-        """Mock Anthropic client."""
-        client = Mock()
-        return client
+        """Mock shared AI client."""
+        return DummyAIClient()
     
     def test_decision_engine_initialization(self, mock_client):
         """Test decision engine initialization."""
@@ -251,11 +268,7 @@ class TestDecisionEngine:
     def test_decide_next_action_discovery_phase(self, mock_prompt, mock_client):
         """Test decision for discovery phase."""
         mock_prompt.return_value = "Mock prompt"
-        
-        # Mock Claude response
-        mock_response = Mock()
-        mock_response.content = [Mock(text='{"action": "run_tool", "tool": "nuclei", "confidence": 0.9}')]
-        mock_client.messages.create.return_value = mock_response
+        mock_client._texts = ['{"action": "run_tool", "tool": "nuclei", "confidence": 0.9}']
         
         engine = DecisionEngine(mock_client)
         context = DecisionContext("scan1", "test.com")
@@ -272,11 +285,7 @@ class TestDecisionEngine:
     def test_decide_phase_transition_to_next(self, mock_prompt, mock_client):
         """Test phase transition decision."""
         mock_prompt.return_value = "Mock prompt"
-        
-        # Mock Claude response
-        mock_response = Mock()
-        mock_response.content = [Mock(text='next')]
-        mock_client.messages.create.return_value = mock_response
+        mock_client._texts = ["next"]
         
         engine = DecisionEngine(mock_client)
         context = DecisionContext("scan1", "test.com")
@@ -291,11 +300,7 @@ class TestDecisionEngine:
     def test_decide_phase_transition_stay(self, mock_prompt, mock_client):
         """Test phase transition decision to stay."""
         mock_prompt.return_value = "Mock prompt"
-        
-        # Mock Claude response
-        mock_response = Mock()
-        mock_response.content = [Mock(text='stay')]
-        mock_client.messages.create.return_value = mock_response
+        mock_client._texts = ["stay"]
         
         engine = DecisionEngine(mock_client)
         context = DecisionContext("scan1", "test.com")
@@ -407,8 +412,8 @@ class TestAutonomousAgent:
     
     @pytest.fixture
     def mock_client(self):
-        """Mock Anthropic client."""
-        return Mock()
+        """Mock shared AI client."""
+        return DummyAIClient()
     
     def test_agent_initialization(self, mock_client):
         """Test agent initialization."""

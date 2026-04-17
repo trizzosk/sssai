@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from modules.ai import get_ai_client
 from modules.api.database import get_db
 from modules.api.models import Campaign, Scan, User
 from modules.api.schemas import CampaignCreate, CampaignResponse
@@ -224,9 +225,7 @@ def _heuristic_cross_target_analysis(scan_reports: dict, all_findings: list) -> 
 
 
 def _run_ai_cross_target_analysis(campaign: Campaign, scan_reports: dict) -> dict:
-    """Use Claude AI to perform deep cross-target analysis."""
-    import anthropic
-
+    """Use the configured AI provider for deep cross-target analysis."""
     # Build condensed context for AI
     context_parts = []
     for scan_id, data in scan_reports.items():
@@ -268,17 +267,14 @@ Perform a thorough cross-target analysis and return a JSON object with these exa
 
 Return ONLY valid JSON, no markdown or other text."""
 
-    client = anthropic.Anthropic()
-    response = client.messages.create(
+    client = get_ai_client()
+    response = client.create_message(
         model=AI_MODEL,
         max_tokens=4000,
         messages=[{"role": "user", "content": prompt}],
     )
 
-    reply = ""
-    for block in response.content:
-        if hasattr(block, "text"):
-            reply += block.text
+    reply = response.text
 
     # Parse JSON from response
     reply = reply.strip()

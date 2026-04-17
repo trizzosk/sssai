@@ -136,6 +136,8 @@ def _build_brief(scan: Scan, scan_id: str, db: Session, user_id: str) -> dict:
         "target": scan.target,
         "scan_type": scan.scan_type,
         "scan_id": scan_id,
+        "ai_provider": scan.ai_provider,
+        "ai_model": scan.ai_model,
     }
     previous = _get_previous_scans(db, user_id, scan_id, scan.target)
 

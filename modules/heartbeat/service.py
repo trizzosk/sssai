@@ -16,11 +16,17 @@ from datetime import datetime
 import httpx
 import redis
 
-from modules.config import AI_MODEL_LIGHT
+from modules.ai import get_ai_client, tool_result_block, tool_result_message
+from modules.config import AI_MODEL_LIGHT, AIConfigError, validate_ai_configuration
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 log = logging.getLogger(__name__)
+
+try:
+    validate_ai_configuration()
+except AIConfigError as exc:
+    log.error("Invalid AI configuration for heartbeat startup: %s", exc)
 
 HEARTBEAT_INTERVAL = int(os.getenv("HEARTBEAT_INTERVAL", "120"))  # seconds
 STUCK_SCAN_TIMEOUT = int(os.getenv("STUCK_SCAN_TIMEOUT_SECONDS", "600"))  # 10 min
@@ -225,17 +231,15 @@ def _check_stuck_scans(engine, r: redis.Redis) -> dict:
 
 
 def _generate_ai_summary(checks: list[dict]) -> str:
-    """Use Claude to generate a concise heartbeat status summary."""
+    """Use the configured AI provider to generate a concise heartbeat summary."""
     try:
-        import anthropic
-
         all_up = all(c["status"] in ("up", "idle") for c in checks)
         down = [c["name"] for c in checks if c["status"] == "down"]
 
         checks_json = json.dumps(checks, indent=1)
 
-        client = anthropic.Anthropic()
-        response = client.messages.create(
+        client = get_ai_client()
+        response = client.create_message(
             model=AI_MODEL_LIGHT,
             max_tokens=300,
             system=(
@@ -248,9 +252,8 @@ def _generate_ai_summary(checks: list[dict]) -> str:
             messages=[{"role": "user", "content": f"Module health checks:\n{checks_json}"}],
         )
 
-        for block in response.content:
-            if hasattr(block, "text"):
-                return block.text
+        if response.text:
+            return response.text
 
     except Exception as e:
         log.warning("AI summary failed: %s", e)
@@ -340,11 +343,9 @@ class HeartbeatService:
         log.info("Heartbeat posted: %s", summary[:100])
 
     def _generate_ai_summary_with_tools(self, checks: list[dict]) -> str:
-        """Use Claude with tools to analyze health AND take action on stuck scans."""
+        """Use the configured AI provider with tools to analyze and act."""
         try:
-            import anthropic
-
-            client = anthropic.Anthropic()
+            client = get_ai_client()
             checks_json = json.dumps(checks, indent=1)
 
             system = (
@@ -360,7 +361,7 @@ class HeartbeatService:
             messages = [{"role": "user", "content": f"Module health checks:\n{checks_json}"}]
 
             for _ in range(5):
-                response = client.messages.create(
+                response = client.create_message(
                     model=AI_MODEL_LIGHT,
                     max_tokens=500,
                     system=system,
@@ -369,20 +370,15 @@ class HeartbeatService:
                 )
 
                 if response.stop_reason == "end_turn":
-                    return "".join(b.text for b in response.content if hasattr(b, "text"))
+                    return response.text
 
                 if response.stop_reason == "tool_use":
                     tool_results = []
-                    for block in response.content:
-                        if block.type == "tool_use":
-                            result = self._handle_heartbeat_tool(block.name, block.input)
-                            tool_results.append({
-                                "type": "tool_result",
-                                "tool_use_id": block.id,
-                                "content": result,
-                            })
-                    messages.append({"role": "assistant", "content": response.content})
-                    messages.append({"role": "user", "content": tool_results})
+                    for block in response.tool_calls:
+                        result = self._handle_heartbeat_tool(block.name, block.input)
+                        tool_results.append(tool_result_block(block.id, result))
+                    messages.append(response.assistant_message())
+                    messages.append(tool_result_message(tool_results))
                     continue
                 break
 

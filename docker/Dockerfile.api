@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir \
     redis boto3 pydantic pydantic-settings stripe \
     "python-jose[cryptography]" "passlib[bcrypt]" "bcrypt<4.1" \
     python-multipart httpx alembic \
-    jinja2 weasyprint pyyaml anthropic "elasticsearch>=8.13,<9" \
+    jinja2 weasyprint pyyaml anthropic openai "elasticsearch>=8.13,<9" \
     pyotp "qrcode[pil]" \
     python-socketio python-socketio-client aiofiles \
     "mcp[sse]"

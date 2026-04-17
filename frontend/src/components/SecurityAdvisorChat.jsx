@@ -248,7 +248,7 @@ export function SecurityAdvisorChat({ token }) {
           <span className="advisor-icon">🛡️</span>
           <div>
             <h2>AI Security Advisor</h2>
-            <p>Powered by Claude — full access to your scan history, findings, and analytics</p>
+            <p>Powered by the shared AI provider layer with full access to your scan history, findings, and analytics</p>
           </div>
         </div>
         <button className="clear-btn" onClick={clearChat} title="Clear conversation">

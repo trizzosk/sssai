@@ -1,6 +1,6 @@
 # SSSAI — Autonomous AI Security Scanner
 
-AI-powered autonomous security auditing platform inspired by [Karpathy's autoresearch principles](https://x.com/karpathy). Point it at a target — a Claude AI agent autonomously plans the attack strategy, runs 80+ security tools with systematic payload variation, proves vulnerabilities with read-only PoCs, challenges its own findings with an adversarial critic, and delivers actionable reports. No manual configuration. No human in the loop.
+AI-powered autonomous security auditing platform inspired by [Karpathy's autoresearch principles](https://x.com/karpathy). Point it at a target and the platform's AI agent autonomously plans the attack strategy, runs 80+ security tools with systematic payload variation, proves vulnerabilities with read-only PoCs, challenges its own findings with an adversarial critic, and delivers actionable reports. No manual configuration. No human in the loop.
 
 ## How It Works
 
@@ -98,7 +98,7 @@ The agent operates under a strict **read-only** testing policy:
 git clone https://github.com/vzeman/sssai.git
 cd sssai/security-scanner
 cp .env.example .env
-# Edit .env — add your ANTHROPIC_API_KEY
+# Edit .env — set `AI_PROVIDER` and the matching API key
 docker compose up --build -d
 open http://localhost:8000
 ```
@@ -110,7 +110,7 @@ Register your first account through the dashboard. The first user becomes the ad
 ```
 User → Dashboard (React SPA) → FastAPI → Redis Queue → Worker Container
                                                             │
-                                              Claude AI Agent (Sonnet 4.6)
+                                              AI Provider Layer
                                               ┌─────────────┼─────────────────┐
                                               │             │                 │
                                          Tool Dispatch   Sub-Agents    Autonomous
@@ -131,16 +131,16 @@ User → Dashboard (React SPA) → FastAPI → Redis Queue → Worker Container
 ### Model Tiers
 | Tier | Model | Used For |
 |------|-------|----------|
-| Discovery | Haiku 4.5 | Routine tool dispatch, HTTP parsing, heartbeat |
-| Reasoning | Sonnet 4.6 | Main scan loop, adaptive planning, exploitation decisions |
-| Critical | Opus 4.6 | Opt-in for highest-stakes scans |
+| Discovery | Claude Haiku 4.5 or GPT-5.4 Mini | Routine tool dispatch, HTTP parsing, heartbeat |
+| Reasoning | Claude Sonnet 4 or GPT-5.4 | Main scan loop, adaptive planning, exploitation decisions |
+| Critical | Claude Opus 4 or GPT-5.4 | Opt-in for highest-stakes scans |
 
 ### The 8 Autonomous Testing Primitives
 
 | Primitive | Module | Purpose |
 |-----------|--------|---------|
 | Budget-based stopping | `agent/budget.py` | Token/cost/duration limits per scan type (quick/security/pentest/full) |
-| Model tiers | `config.py` | Haiku for dispatch, Sonnet for reasoning, Opus for critical |
+| Model tiers | `config.py` | Provider-aware discovery, reasoning, and critical model routing |
 | Auto-recall memory | `agent/memory.py` | Prior experience on similar targets auto-injected into planning |
 | Exploitation gate | `agent/exploitation_gate.py` | Prove high/critical findings with PoC or demote |
 | Payload sweeper | `agent/payload_sweeper.py` | 10 vuln classes, oracle-scored systematic parameter variation |
@@ -167,7 +167,7 @@ User → Dashboard (React SPA) → FastAPI → Redis Queue → Worker Container
 ## Requirements
 
 - Docker & Docker Compose
-- Anthropic API key
+- Anthropic or OpenAI API key
 - ~8 GB disk space
 
 ## Documentation

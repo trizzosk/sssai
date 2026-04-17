@@ -5,6 +5,8 @@ trend analysis, and AI-generated weekly security briefs.
 """
 
 from fastapi import APIRouter, Depends, Query
+
+from modules.ai import get_ai_client
 from modules.api.auth import get_current_user
 from modules.api.models import User
 from modules.infra.elasticsearch import search
@@ -284,9 +286,8 @@ def get_weekly_brief(
 
 
 def _generate_weekly_brief_text(overall_avg: float | None, targets: list[dict]) -> str:
-    """Generate a weekly security brief using Claude."""
+    """Generate a weekly security brief using the configured AI provider."""
     try:
-        import anthropic
         import json
         from modules.config import AI_MODEL
 
@@ -315,16 +316,13 @@ def _generate_weekly_brief_text(overall_avg: float | None, targets: list[dict]) 
             "Be specific and actionable."
         )
 
-        client = anthropic.Anthropic()
-        response = client.messages.create(
+        client = get_ai_client()
+        response = client.create_message(
             model=AI_MODEL,
             max_tokens=500,
             messages=[{"role": "user", "content": prompt}],
         )
-        text = ""
-        for block in response.content:
-            if hasattr(block, "text"):
-                text += block.text
+        text = response.text
         return text.strip()
     except Exception:
         if overall_avg is not None:

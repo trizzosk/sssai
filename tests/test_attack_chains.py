@@ -1,10 +1,22 @@
 """Unit tests for attack chain analysis and exploitation narratives."""
 
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock
 
+from modules.ai.schema import AIResponse, AITextBlock, AIUsage
 # We'll test the attack chain analysis module
 from modules.agent.scan_agent import _run_attack_chain_analysis
+
+
+def _mock_client_with_text(text: str) -> MagicMock:
+    client = MagicMock()
+    client.create_message.return_value = AIResponse(
+        provider_name="test",
+        stop_reason="end_turn",
+        output=[AITextBlock(text=text)],
+        usage=AIUsage(input_tokens=100, output_tokens=50),
+    )
+    return client
 
 
 class TestAttackChainAnalysis:
@@ -48,14 +60,14 @@ class TestAttackChainAnalysis:
         chains = _run_attack_chain_analysis(client, report)
         assert chains == []
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_chainable_patterns_trigger_analysis(self, mock_anthropic_class):
+    def test_chainable_patterns_trigger_analysis(self):
         """When findings match attack chain patterns, LLM should be called."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text='[{"title":"XSS to Account Takeover","chain_risk_score":85,"steps":[{"finding_ref":"Reflected XSS","action":"Inject malicious script"},{"finding_ref":"Missing CSRF Token","action":"Perform unwanted action"}],"impact":"Account compromise","likelihood":"high","prerequisites":"Victim must click link"}]')]
-        mock_response.usage = MagicMock(input_tokens=100, output_tokens=50)
-        mock_client.messages.create.return_value = mock_response
+        mock_client = _mock_client_with_text(
+            '[{"title":"XSS to Account Takeover","chain_risk_score":85,'
+            '"steps":[{"finding_ref":"Reflected XSS","action":"Inject malicious script"},'
+            '{"finding_ref":"Missing CSRF Token","action":"Perform unwanted action"}],'
+            '"impact":"Account compromise","likelihood":"high","prerequisites":"Victim must click link"}]'
+        )
 
         report = {
             "findings": [
@@ -77,16 +89,11 @@ class TestAttackChainAnalysis:
         chains = _run_attack_chain_analysis(mock_client, report)
 
         # LLM should be called since patterns match
-        assert mock_client.messages.create.called
+        assert mock_client.create_message.called
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_three_findings_triggers_analysis_regardless_of_patterns(self, mock_anthropic_class):
+    def test_three_findings_triggers_analysis_regardless_of_patterns(self):
         """With 3+ findings, always attempt LLM analysis."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text="[]")]
-        mock_response.usage = MagicMock(input_tokens=100, output_tokens=50)
-        mock_client.messages.create.return_value = mock_response
+        mock_client = _mock_client_with_text("[]")
 
         report = {
             "findings": [
@@ -96,12 +103,10 @@ class TestAttackChainAnalysis:
         }
 
         chains = _run_attack_chain_analysis(mock_client, report)
-        assert mock_client.messages.create.called
+        assert mock_client.create_message.called
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_chain_response_parsing(self, mock_anthropic_class):
+    def test_chain_response_parsing(self):
         """Verify proper parsing of LLM chain response."""
-        mock_client = MagicMock()
         chain_json = '''[
             {
                 "title": "Open Redirect + Phishing",
@@ -115,10 +120,7 @@ class TestAttackChainAnalysis:
                 "prerequisites": "Victim clicks attacker-supplied link"
             }
         ]'''
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text=chain_json)]
-        mock_response.usage = MagicMock(input_tokens=100, output_tokens=50)
-        mock_client.messages.create.return_value = mock_response
+        mock_client = _mock_client_with_text(chain_json)
 
         report = {
             "findings": [
@@ -134,10 +136,8 @@ class TestAttackChainAnalysis:
         assert len(chains[0]["steps"]) == 2
         assert chains[0]["impact"] == "Session hijacking and credential theft"
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_multiple_chains_detection(self, mock_anthropic_class):
+    def test_multiple_chains_detection(self):
         """Multiple attack chains in a single response should all be captured."""
-        mock_client = MagicMock()
         chain_json = '''[
             {
                 "title": "Chain 1",
@@ -156,10 +156,7 @@ class TestAttackChainAnalysis:
                 "prerequisites": "Prereq 2"
             }
         ]'''
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text=chain_json)]
-        mock_response.usage = MagicMock(input_tokens=200, output_tokens=100)
-        mock_client.messages.create.return_value = mock_response
+        mock_client = _mock_client_with_text(chain_json)
 
         report = {
             "findings": [
@@ -174,10 +171,8 @@ class TestAttackChainAnalysis:
         assert chains[0]["title"] == "Chain 1"
         assert chains[1]["title"] == "Chain 2"
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_chain_risk_score_defaults_when_missing(self, mock_anthropic_class):
+    def test_chain_risk_score_defaults_when_missing(self):
         """If chain_risk_score is missing, should default to reasonable value."""
-        mock_client = MagicMock()
         chain_json = '''[
             {
                 "title": "Missing Score Chain",
@@ -187,10 +182,7 @@ class TestAttackChainAnalysis:
                 "prerequisites": "Some prereq"
             }
         ]'''
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text=chain_json)]
-        mock_response.usage = MagicMock(input_tokens=100, output_tokens=50)
-        mock_client.messages.create.return_value = mock_response
+        mock_client = _mock_client_with_text(chain_json)
 
         report = {
             "findings": [
@@ -205,12 +197,9 @@ class TestAttackChainAnalysis:
         assert chains[0].get("chain_risk_score") is not None
         assert 0 <= chains[0]["chain_risk_score"] <= 100
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_sql_injection_plus_misconfigured_db_chain(self, mock_anthropic_class):
+    def test_sql_injection_plus_misconfigured_db_chain(self):
         """Real-world scenario: SQL injection + misconfigured DB → data exfiltration."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text='''[
+        mock_client = _mock_client_with_text('''[
             {
                 "title": "SQL Injection → Data Exfiltration",
                 "chain_risk_score": 95,
@@ -222,9 +211,7 @@ class TestAttackChainAnalysis:
                 "likelihood": "high",
                 "prerequisites": "SQL injection vulnerability exists"
             }
-        ]''')]
-        mock_response.usage = MagicMock(input_tokens=150, output_tokens=80)
-        mock_client.messages.create.return_value = mock_response
+        ]''')
 
         report = {
             "findings": [
@@ -238,12 +225,9 @@ class TestAttackChainAnalysis:
         assert chains[0]["chain_risk_score"] == 95
         assert "data exfiltration" in chains[0]["impact"].lower()
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_idor_plus_pii_exposure_chain(self, mock_anthropic_class):
+    def test_idor_plus_pii_exposure_chain(self):
         """Real-world scenario: IDOR + PII disclosure → mass breach."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text='''[
+        mock_client = _mock_client_with_text('''[
             {
                 "title": "IDOR + PII Exposure → Mass Breach",
                 "chain_risk_score": 98,
@@ -255,9 +239,7 @@ class TestAttackChainAnalysis:
                 "likelihood": "high",
                 "prerequisites": "Valid user account to make initial request"
             }
-        ]''')]
-        mock_response.usage = MagicMock(input_tokens=150, output_tokens=80)
-        mock_client.messages.create.return_value = mock_response
+        ]''')
 
         report = {
             "findings": [
@@ -271,12 +253,9 @@ class TestAttackChainAnalysis:
         assert chains[0]["chain_risk_score"] == 98
         assert "mass data breach" in chains[0]["impact"].lower()
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_stored_xss_plus_admin_context_chain(self, mock_anthropic_class):
+    def test_stored_xss_plus_admin_context_chain(self):
         """Real-world scenario: Stored XSS + admin access → privilege escalation."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text='''[
+        mock_client = _mock_client_with_text('''[
             {
                 "title": "Stored XSS in Admin Panel → Account Takeover",
                 "chain_risk_score": 96,
@@ -289,9 +268,7 @@ class TestAttackChainAnalysis:
                 "likelihood": "high",
                 "prerequisites": "Admin must view comments within reasonable timeframe"
             }
-        ]''')]
-        mock_response.usage = MagicMock(input_tokens=150, output_tokens=80)
-        mock_client.messages.create.return_value = mock_response
+        ]''')
 
         report = {
             "findings": [
@@ -345,14 +322,11 @@ class TestAttackChainPatterns:
 class TestAttackChainIntegration:
     """Integration tests for attack chain analysis in full scan context."""
 
-    @patch("modules.agent.scan_agent.anthropic.Anthropic")
-    def test_attack_chain_included_in_final_report(self, mock_anthropic_class):
+    def test_attack_chain_included_in_final_report(self):
         """Attack chains should be available in scan report structure."""
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = [MagicMock(text='[{"title":"Test Chain","chain_risk_score":80,"steps":[],"impact":"Test impact","likelihood":"high","prerequisites":"Test"}]')]
-        mock_response.usage = MagicMock(input_tokens=100, output_tokens=50)
-        mock_client.messages.create.return_value = mock_response
+        mock_client = _mock_client_with_text(
+            '[{"title":"Test Chain","chain_risk_score":80,"steps":[],"impact":"Test impact","likelihood":"high","prerequisites":"Test"}]'
+        )
 
         report = {
             "findings": [
@@ -375,4 +349,4 @@ class TestAttackChainIntegration:
         report = {"findings": []}
         chains = _run_attack_chain_analysis(client, report)
         assert chains == []
-        assert client.messages.create.call_count == 0
+        assert client.create_message.call_count == 0

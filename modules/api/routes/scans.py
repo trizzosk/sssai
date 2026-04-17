@@ -10,7 +10,9 @@ from sqlalchemy.orm import Session
 from modules.api.database import get_db
 from modules.api.models import Scan, User
 from modules.api.schemas import ScanCreate, ScanResponse, VerificationCreate
+from modules.api.ai_config import get_platform_ai_defaults
 from modules.api.auth import get_current_user
+from modules.config import AIConfigError, resolve_scan_ai_settings, validate_scan_ai_configuration
 from modules.infra import get_queue, get_storage
 from modules.infra.checkpoint import load_checkpoint, build_resume_context, delete_checkpoint
 from modules.infra.elasticsearch import search as es_search
@@ -23,6 +25,27 @@ _REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379")
 _STUCK_TIMEOUT = int(os.environ.get("STUCK_SCAN_TIMEOUT_SECONDS", "600"))
 
 router = APIRouter()
+
+
+def _merge_scan_ai_config(
+    config: dict | None,
+    *,
+    ai_provider: str,
+    ai_model: str,
+    ai_model_discovery: str | None = None,
+    ai_model_critical: str | None = None,
+    ai_model_light: str | None = None,
+) -> dict:
+    merged = dict(config or {})
+    merged["ai_provider"] = ai_provider
+    merged["ai_model"] = ai_model
+    if ai_model_discovery:
+        merged["ai_model_discovery"] = ai_model_discovery
+    if ai_model_critical:
+        merged["ai_model_critical"] = ai_model_critical
+    if ai_model_light:
+        merged["ai_model_light"] = ai_model_light
+    return merged
 
 
 def _paginated_response(items: list, total: int, skip: int, limit: int) -> dict:
@@ -44,7 +67,42 @@ def create_scan(body: ScanCreate, user: User = Depends(get_current_user), db: Se
     The scan is queued for processing by the worker service.
     Supported scan types: security, adaptive, quick, api, ssl, headers, recon, vulnerability.
     """
-    scan = Scan(user_id=user.id, target=body.target, scan_type=body.scan_type, config=body.config)
+    try:
+        platform_defaults = get_platform_ai_defaults(db)
+        ai_settings = resolve_scan_ai_settings(
+            provider=body.ai_provider or platform_defaults["ai_provider"],
+            model=body.ai_model or (
+                platform_defaults["ai_model_reasoning"] if body.ai_provider is None else None
+            ),
+            discovery_model=platform_defaults["ai_model_discovery"] if body.ai_provider is None else None,
+            critical_model=platform_defaults["ai_model_critical"] if body.ai_provider is None else None,
+            light_model=platform_defaults["ai_model_light"] if body.ai_provider is None else None,
+        )
+        validate_scan_ai_configuration(
+            provider=ai_settings["provider"],
+            model=ai_settings["reasoning_model"],
+            discovery_model=ai_settings["discovery_model"],
+            critical_model=ai_settings["critical_model"],
+            light_model=ai_settings["light_model"],
+        )
+    except AIConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    scan = Scan(
+        user_id=user.id,
+        target=body.target,
+        scan_type=body.scan_type,
+        config=_merge_scan_ai_config(
+            body.config,
+            ai_provider=ai_settings["provider"],
+            ai_model=ai_settings["reasoning_model"],
+            ai_model_discovery=ai_settings["discovery_model"],
+            ai_model_critical=ai_settings["critical_model"],
+            ai_model_light=ai_settings["light_model"],
+        ),
+        ai_provider=ai_settings["provider"],
+        ai_model=ai_settings["reasoning_model"],
+    )
     db.add(scan)
     db.commit()
     db.refresh(scan)
@@ -186,6 +244,8 @@ def get_report(
         "scan_id": scan.id,
         "target": scan.target,
         "scan_type": scan.scan_type,
+        "ai_provider": scan.ai_provider,
+        "ai_model": scan.ai_model,
         "status": scan.status,
         "created_at": scan.created_at.isoformat() if scan.created_at else None,
         "completed_at": scan.completed_at.isoformat() if scan.completed_at else None,
@@ -280,6 +340,8 @@ def retry_scan(scan_id: str, user: User = Depends(get_current_user), db: Session
             **(scan.config or {}),
             "retry_context": retry_context,
         },
+        ai_provider=scan.ai_provider,
+        ai_model=scan.ai_model,
     )
     db.add(new_scan)
     db.commit()
@@ -354,9 +416,15 @@ def verify_scan(
         target=original_scan.target,
         scan_type="verification",
         config={
-            **extra_config,
+            **_merge_scan_ai_config(
+                extra_config,
+                ai_provider=original_scan.ai_provider,
+                ai_model=original_scan.ai_model,
+            ),
             "verification_context": verification_context,
         },
+        ai_provider=original_scan.ai_provider,
+        ai_model=original_scan.ai_model,
     )
     db.add(new_scan)
     db.commit()
@@ -374,6 +442,8 @@ def verify_scan(
         "verification_of": scan_id,
         "target": new_scan.target,
         "scan_type": new_scan.scan_type,
+        "ai_provider": new_scan.ai_provider,
+        "ai_model": new_scan.ai_model,
         "status": new_scan.status,
         "findings_count": new_scan.findings_count,
         "created_at": new_scan.created_at.isoformat() if new_scan.created_at else None,
@@ -415,7 +485,11 @@ def start_recommended_scan(
             "parent_scan_id": scan_id,
             "discovery_reason": reason,
             "recommended": True,
+            "ai_provider": parent.ai_provider,
+            "ai_model": parent.ai_model,
         },
+        ai_provider=parent.ai_provider,
+        ai_model=parent.ai_model,
     )
     db.add(scan)
     db.commit()
@@ -432,6 +506,8 @@ def start_recommended_scan(
         "scan_id": scan.id,
         "target": target,
         "scan_type": scan_type,
+        "ai_provider": scan.ai_provider,
+        "ai_model": scan.ai_model,
         "parent_scan_id": scan_id,
         "status": "queued",
     }

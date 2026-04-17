@@ -7,10 +7,16 @@ import signal
 import sys
 
 from modules.agent.scan_agent import run_scan, run_validation
+from modules.config import AIConfigError, validate_scan_ai_configuration
 from modules.infra import get_queue
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
+
+try:
+    validate_scan_ai_configuration()
+except AIConfigError as exc:
+    log.error("Invalid AI configuration for worker startup: %s", exc)
 
 
 class RedisLogHandler(logging.Handler):

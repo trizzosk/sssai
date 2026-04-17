@@ -5,6 +5,7 @@ from sqlalchemy import String, Integer, Float, DateTime, Boolean, JSON, ForeignK
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from modules.api.database import Base
+from modules.config import AI_MODEL_REASONING, AI_PROVIDER
 
 
 class User(Base):
@@ -62,6 +63,8 @@ class Scan(Base):
     risk_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     findings_count: Mapped[int] = mapped_column(Integer, default=0)
     config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    ai_provider: Mapped[str] = mapped_column(String, default=AI_PROVIDER)
+    ai_model: Mapped[str] = mapped_column(String, default=AI_MODEL_REASONING)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     schedule_id: Mapped[str | None] = mapped_column(ForeignKey("scheduled_scans.id"), nullable=True)
@@ -72,6 +75,15 @@ class Scan(Base):
 
     user: Mapped["User"] = relationship(back_populates="scans")
     campaign: Mapped["Campaign | None"] = relationship(back_populates="scans")
+
+
+class PlatformSetting(Base):
+    __tablename__ = "platform_settings"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class Monitor(Base):

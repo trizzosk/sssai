@@ -95,6 +95,8 @@ class ScanCreate(BaseModel):
     target: str
     scan_type: str = "security"
     config: dict | None = None
+    ai_provider: str | None = None
+    ai_model: str | None = None
 
     @field_validator("config")
     @classmethod
@@ -110,6 +112,8 @@ class ScanResponse(BaseModel):
     id: str
     target: str
     scan_type: str
+    ai_provider: str
+    ai_model: str
     status: str
     risk_score: float | None = None
     findings_count: int = 0
@@ -120,6 +124,23 @@ class ScanResponse(BaseModel):
     estimated_cost: float = 0.0
 
     model_config = {"from_attributes": True}
+
+
+class PlatformAIConfigResponse(BaseModel):
+    ai_provider: str
+    ai_model_discovery: str
+    ai_model_reasoning: str
+    ai_model_critical: str
+    ai_model_light: str
+    user_preferences_deferred: bool = True
+
+
+class PlatformAIConfigUpdate(BaseModel):
+    ai_provider: str | None = None
+    ai_model_discovery: str | None = None
+    ai_model_reasoning: str | None = None
+    ai_model_critical: str | None = None
+    ai_model_light: str | None = None
 
 
 # ─── Monitors ──────────────────────────────────────────────────────────

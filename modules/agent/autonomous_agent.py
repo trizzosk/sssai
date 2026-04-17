@@ -46,6 +46,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 
 import anthropic
+from modules.ai import AIClientProtocol, coerce_ai_client
 
 log = logging.getLogger(__name__)
 
@@ -181,8 +182,8 @@ class StateManager:
 class VulnerabilityAssessment:
     """Real-time vulnerability assessment and risk evaluation."""
     
-    def __init__(self, client: anthropic.Anthropic):
-        self.client = client
+    def __init__(self, client: AIClientProtocol | anthropic.Anthropic):
+        self.client = coerce_ai_client(client)
     
     def assess_risk_score(self, findings: List[Dict]) -> Dict[str, Any]:
         """
@@ -307,8 +308,8 @@ class DecisionEngine:
     - How to adapt when things change
     """
     
-    def __init__(self, client: anthropic.Anthropic, model: str = "claude-3-5-sonnet-20241022"):
-        self.client = client
+    def __init__(self, client: AIClientProtocol | anthropic.Anthropic, model: str = "claude-3-5-sonnet-20241022"):
+        self.client = coerce_ai_client(client)
         self.model = model
         self.decision_log = []
     
@@ -328,7 +329,7 @@ class DecisionEngine:
         prompt = self._build_decision_prompt(context)
         
         try:
-            response = self.client.messages.create(
+            response = self.client.create_message(
                 model=self.model,
                 max_tokens=2000,
                 messages=[{
@@ -337,7 +338,7 @@ class DecisionEngine:
                 }],
             )
             
-            text = response.content[0].text
+            text = response.text
             
             # Try to parse JSON from response
             try:
@@ -496,13 +497,13 @@ Respond with ONLY one word:
 - end (scan is complete)"""
         
         try:
-            response = self.client.messages.create(
+            response = self.client.create_message(
                 model=self.model,
                 max_tokens=100,
                 messages=[{"role": "user", "content": prompt}],
             )
             
-            decision = response.content[0].text.strip().lower()
+            decision = response.text.strip().lower()
             
             if "next" in decision:
                 # Determine next phase
@@ -696,12 +697,12 @@ class AutonomousAgent:
     """
     
     def __init__(self, scan_id: str, target: str, scan_type: str = "standard",
-                 storage=None, client: anthropic.Anthropic = None):
+                 storage=None, client: AIClientProtocol | anthropic.Anthropic | None = None):
         self.scan_id = scan_id
         self.target = target
         self.scan_type = scan_type
         self.storage = storage
-        self.client = client or anthropic.Anthropic()
+        self.client = coerce_ai_client(client)
         
         # Core components
         self.state_manager = StateManager()

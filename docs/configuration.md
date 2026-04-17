@@ -8,40 +8,52 @@ All configuration is done through environment variables in the `.env` file. Copy
 
 | Variable | Description |
 |----------|-------------|
-| `ANTHROPIC_API_KEY` | Your Anthropic API key. [Get one here](https://console.anthropic.com/). |
+| `AI_PROVIDER` | Active AI provider. Supported values: `anthropic`, `openai`. |
+| `ANTHROPIC_API_KEY` | Anthropic API key when `AI_PROVIDER=anthropic`. [Get one here](https://console.anthropic.com/). |
+| `OPENAI_API_KEY` | OpenAI API key when `AI_PROVIDER=openai`. [Get one here](https://platform.openai.com/api-keys). |
 
 ### AI Models
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AI_MODEL` | `claude-haiku-4-5-20251001` | Primary model for scans, chat, and sub-agents |
-| `AI_MODEL_LIGHT` | `claude-haiku-4-5-20251001` | Lightweight model for heartbeat, execution monitor, chain summarization, reflector |
+| `AI_MODEL` | Provider-specific default | Primary reasoning model for scans, chat, and sub-agents |
+| `AI_MODEL_DISCOVERY` | Provider-specific default | Discovery and tool-routing model |
+| `AI_MODEL_CRITICAL` | Provider-specific default | Optional higher-tier model for critical reasoning paths |
+| `AI_MODEL_LIGHT` | Provider-specific default | Lightweight model for heartbeat, execution monitor, chain summarization, reflector |
 
-**Available models:**
+**Provider defaults:**
 
-| Model | ID | Input $/1M tokens | Output $/1M tokens | Best For |
-|-------|----|-------------------|--------------------| ---------|
-| Haiku 4.5 | `claude-haiku-4-5-20251001` | $0.80 | $4.00 | Cost-efficient scanning, high volume |
-| Sonnet 4 | `claude-sonnet-4-20250514` | $3.00 | $15.00 | Balanced quality and cost |
-| Opus 4 | `claude-opus-4-20250514` | $15.00 | $75.00 | Maximum accuracy, complex targets |
+| Provider | Discovery | Reasoning | Critical | Light |
+|----------|-----------|-----------|----------|-------|
+| `anthropic` | `claude-haiku-4-5-20251001` | `claude-sonnet-4-20250514` | `claude-opus-4-20250514` | `claude-haiku-4-5-20251001` |
+| `openai` | `gpt-5.4-mini` | `gpt-5.4` | `gpt-5.4` | `gpt-5.4-mini` |
 
 **Recommended configurations:**
 
 ```bash
-# Cheapest — Haiku for everything (default)
-AI_MODEL=claude-haiku-4-5-20251001
-AI_MODEL_LIGHT=claude-haiku-4-5-20251001
+# Anthropic defaults
+AI_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-your-key-here
 
-# Balanced — Sonnet for scans, Haiku for utilities
-AI_MODEL=claude-sonnet-4-20250514
-AI_MODEL_LIGHT=claude-haiku-4-5-20251001
+# OpenAI defaults
+AI_PROVIDER=openai
+OPENAI_API_KEY=sk-proj-your-key-here
 
-# Maximum quality — Opus for scans, Sonnet for utilities
+# Anthropic with upgraded reasoning
+AI_PROVIDER=anthropic
 AI_MODEL=claude-opus-4-20250514
 AI_MODEL_LIGHT=claude-sonnet-4-20250514
+
+# OpenAI with explicit tier overrides
+AI_PROVIDER=openai
+AI_MODEL=gpt-5.4
+AI_MODEL_DISCOVERY=gpt-5.4-mini
+AI_MODEL_LIGHT=gpt-5.4-mini
 ```
 
-Token costs are calculated automatically based on the selected model and displayed in scan reports.
+Token costs are calculated automatically based on the selected provider and model and displayed in scan reports.
+
+Platform defaults apply when a scan does not specify its own provider or model overrides. Per-scan overrides are validated before execution, and tier-specific fallbacks use the defaults for the selected provider so mismatched provider/model combinations fail fast.
 
 ### Infrastructure
 
